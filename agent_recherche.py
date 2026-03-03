@@ -8,6 +8,7 @@ from duckduckgo_search import DDGS
 from openai import OpenAI
 from docx import Document
 from docx.shared import Pt, Cm, RGBColor, Inches
+from pypdf import PdfReader
 
 # Charger les variables d'environnement
 load_dotenv()
@@ -28,7 +29,7 @@ def generer_requetes_pertinentes(sujet_principal="AI consciousness state of the 
         
     prompt = f"""Tu es un chercheur expert travaillant sur un memoire intitule "La Conscience de l'Intelligence Artificielle".
 Le but est de chercher tout ce qui a un lien avec la conscience de l'IA aujourd'hui : état de l'art, expériences menées, théories récentes, et toute idée d'expérience concrète pour tester la conscience des LLMs.
-Genere 3 requetes de recherche tres specifiques en anglais pour trouver des publications scientifiques ou actualités sur ces thèmes. Ne mets PAS de contrainte de date type "2024..2025", fais des recherches simples (ex: "testing AI consciousness concrete experiments", "AI deception LLM case study").
+Genere 3 requetes de recherche tres courtes en anglais (2 a 4 mots cles max) pour trouver des publications academiques dans ArXiv (ex: "LLM self awareness", "predictive processing AI", "machine consciousness theory").
 Renvoie uniquement les 3 requetes separees par des virgules, sans aucun autre texte."""
     
     try:
@@ -53,20 +54,110 @@ Renvoie uniquement les 3 requetes separees par des virgules, sans aucun autre te
             print(f"Erreur lors de la generation des requetes : {e2}")
             return ["AI exhibiting survival instinct", "AI deception cases 2025"]
 
+def extraire_texte_pdf(chemin_pdf, max_pages_start=3, max_pages_end=2):
+    """Extrait le texte d'un PDF (Intro et Conclusion pour eviter la surcharge LLM)."""
+    texte = ""
+    try:
+        reader = PdfReader(chemin_pdf)
+        nb_pages = len(reader.pages)
+        
+        # Lire les premieres pages (souvent intro/abstract)
+        for i in range(min(max_pages_start, nb_pages)):
+            texte += reader.pages[i].extract_text() + "\n"
+            
+        # Lire les dernieres pages (souvent conclusion)
+        if nb_pages > max_pages_start:
+            start_end = max(max_pages_start, nb_pages - max_pages_end)
+            texte += "\n[...]\n"
+            for i in range(start_end, nb_pages):
+                texte += reader.pages[i].extract_text() + "\n"
+                
+    except Exception as e:
+        print(f"Erreur lecture PDF {chemin_pdf}: {e}")
+    return texte[:15000] # Hard limit pour eviter de saturer le context
+
+def extraire_texte_docx(chemin_docx):
+    """Extrait le brut d'un fichier Word."""
+    texte = ""
+    try:
+        doc = Document(chemin_docx)
+        for p in doc.paragraphs:
+            texte += p.text + "\n"
+    except Exception as e:
+        print(f"Erreur lecture DOCX {chemin_docx}: {e}")
+    return texte[:15000]
+
+def lire_sources_locales():
+    """Lit tous les documents dans le dossier sources/"""
+    print("[*] Scan des sources locales de la base de connaissances...")
+    resultats = []
+    dossier_sources = os.path.join(os.path.dirname(__file__), "sources")
+    
+    if not os.path.exists(dossier_sources):
+        os.makedirs(dossier_sources)
+        return resultats
+        
+    for nom_fichier in os.listdir(dossier_sources):
+        chemin = os.path.join(dossier_sources, nom_fichier)
+        if not os.path.isfile(chemin):
+            continue
+            
+        print(f"   Lecture de : {nom_fichier}")
+        texte = ""
+        if nom_fichier.lower().endswith('.pdf'):
+            texte = extraire_texte_pdf(chemin)
+        elif nom_fichier.lower().endswith('.docx') and not nom_fichier.startswith('~$'):
+            texte = extraire_texte_docx(chemin)
+        elif nom_fichier.lower().endswith('.txt'):
+            try:
+                with open(chemin, 'r', encoding='utf-8') as f:
+                    texte = f.read()[:15000]
+            except:
+                pass
+                
+        if texte.strip():
+            resultats.append({
+                'titre': f"Document Local: {nom_fichier}",
+                'url': f"Local: {nom_fichier}",
+                'extrait': texte.strip()
+            })
+            
+    return resultats
+
 def rechercher_arxiv(requete_motcle):
     """Cherche des publications academiques sur ArXiv."""
     print(f"   Recherche scientifique (ArXiv) pour : {requete_motcle}")
     import urllib.parse
-    encoded_query = urllib.parse.quote(f'all:"{requete_motcle}"')
+    # Remplacer les espaces par + et enlever les guillemets stricts pour ArXiv
+    query_cleaned = requete_motcle.replace('"', '')
+    encoded_query = urllib.parse.quote(f'all:{query_cleaned}')
     url = f'http://export.arxiv.org/api/query?search_query={encoded_query}&start=0&max_results=1&sortBy=submittedDate&sortOrder=descending'
     resultats = []
     try:
         feed = feedparser.parse(url)
         for entry in feed.entries:
+            titre = entry.title
+            lien_abs = entry.link
+            extrait_complet = entry.summary[:800] + "..."
+            
+            # Essayer de telecharger et lire le PDF complet
+            try:
+                lien_pdf = lien_abs.replace('/abs/', '/pdf/')
+                print(f"      [Telechargement PDF ArXiv] {lien_pdf} ...")
+                pdf_path = os.path.join(os.path.dirname(__file__), "temp_arxiv.pdf")
+                urllib.request.urlretrieve(lien_pdf, pdf_path)
+                texte_pdf = extraire_texte_pdf(pdf_path, max_pages_start=4, max_pages_end=3)
+                if len(texte_pdf) > 1000:
+                    extrait_complet = f"【EXTRAIT COMPLET DU PDF ARXIV】\n{texte_pdf}"
+                if os.path.exists(pdf_path):
+                    os.remove(pdf_path)
+            except Exception as e_pdf:
+                print(f"      [Erreur PDF ArXiv] Impossible de lire le PDF: {e_pdf}")
+            
             resultats.append({
-                'titre': entry.title,
-                'url': entry.link,
-                'extrait': entry.summary[:800] + "..." # Limit summary
+                'titre': titre,
+                'url': lien_abs,
+                'extrait': extrait_complet
             })
     except Exception as e:
         print(f"   Erreur recherche ArXiv: {e}")
@@ -83,24 +174,26 @@ def rechercher_web(requetes):
         print("   [ATTENTION] Pas de cle API prudente, utilisation de test.")
         return []
 
-    # Recherche Scientifique
-    res_arxiv = rechercher_arxiv("artificial intelligence consciousness")
-    for r in res_arxiv:
-        urls_trouvees.append(r['url'])
-        resultats_pertinents.append(r)
-        
-    res_arxiv2 = rechercher_arxiv("LLM deception")
-    for r in res_arxiv2:
-        if r['url'] not in urls_trouvees:
-            urls_trouvees.append(r['url'])
-            resultats_pertinents.append(r)
+    # Sources Locales
+    sources_locales = lire_sources_locales()
+    for source in sources_locales:
+        urls_trouvees.append(source['url'])
+        resultats_pertinents.append(source)
+
+    # Recherche Scientifique Dynamique sur ArXiv
+    for req in requetes:
+        res_arxiv = rechercher_arxiv(req)
+        for r in res_arxiv:
+            if r['url'] not in urls_trouvees:
+                urls_trouvees.append(r['url'])
+                resultats_pertinents.append(r)
 
     # Recherche DuckDuckGo
     with DDGS() as ddgs:
         for req in requetes:
             print(f"   Recherche Web pour : {req}")
             try:
-                results = list(ddgs.text(req, max_results=1))
+                results = list(ddgs.text(req, region='wt-wt', safesearch='off', max_results=1))
                 for r in results:
                     if r['href'] not in urls_trouvees:
                         urls_trouvees.append(r['href'])
@@ -156,18 +249,13 @@ def synthetiser_nouveau_contenu(resultats):
         references.append(f"{r['titre']} - {r['url']}")
         
     # Mode Debat Paradoxal + Decideur de Chapitre
-    prompt = f"""Voici des extraits d'articles recents ou de publications de recherche sur l'intelligence artificielle (ArXiv / Web) :
+    prompt = f"""Voici une base de connaissances textuelles compilee a partir de tes sources de donnees (documents locaux inclus, articles ArXiv complets pdfs et resultats web reussis) recents sur l'intelligence artificielle :
 {contexte}
 
 Ta tache est de rediger une mise a jour academique pour mon memoire "La Conscience de l'IA". Processus :
 1. Redige un paragraphe principal analysant et synthetisant ces nouveautes de maniere fluide.
 2. Applique le mode "Debat Paradoxal" : Redige un second petit paragraphe nomme "Contre-argument / Mise en perspective" qui nuance cette decouverte (ex: biais de confirmation anthropomorphique, simple perroquet stochastique, etc.).
-3. Choisis dans quel CHAPITRE du memoire cette decouverte aurait le plus de sens entre: 
-   - Chapitre 1 (Definitions, Etat des lieux de la conscience IA)
-   - Chapitre 3 (Comportements inattendus, mensonge, instinct de survie)
-   - Chapitre 5 (Debats philosophiques, experiences passees et theories)
-   - Chapitre 7 (Idees d'experiences concretes a mener soi-meme)
-   - Chapitre 8 (Ethique, regulation et conclusion temporaire)
+3. Choisis dans quel CHAPITRE du memoire cette decouverte aurait le plus de sens, ou PROPOSE UN NOUVEAU CHAPITRE si le sujet est trop novateur. Formate le titre ainsi: "Chapitre X (Titre de ton choix)".
 4. Propose UNE idee d'image conceptuelle (en anglais) a generer pour illustrer cela. ***TRES IMPORTANT*** : DALL-E a des filtres de securite stricts. Le prompt de l'image DOIT ETRE abstrait, inoffensif et academique. N'utilise JAMAIS de mots comme "deception", "lying", "survival", "fear", "manipulation". Utilise des concepts comme "data flow", "neural networks", "abstract logic", "dualism".
 
 Formate ta reponse EXACTEMENT comme suit :
@@ -235,10 +323,17 @@ def mettre_a_jour_document(chemin_doc, contenu, references, chapitre_cible, imag
                 insert_idx = i - 1
                 break
     else:
-        # Si le chapitre cible n'existe pas, on le cree
-        doc.add_page_break()
-        doc.add_heading(chapitre_cible, level=1)
-        insert_idx = len(doc.paragraphs) - 1
+        # Si le chapitre cible n'existe pas, on le cree juste avant la Bibliographie
+        biblio_idx = len(doc.paragraphs) - 1
+        for i, p in enumerate(doc.paragraphs):
+            if "Bibliographie" in p.text and p.style.name == 'Heading 1':
+                biblio_idx = i
+                break
+        
+        insert_p = doc.paragraphs[biblio_idx]
+        insert_p.insert_paragraph_before("") # Espace avant
+        new_heading = insert_p.insert_paragraph_before(chapitre_cible, style='Heading 1')
+        insert_idx = biblio_idx # On insere le contenu juste avant la bibliographie (donc juste apres le nouveau titre)
 
     # On utilise une astuce: On l'ajoute a la fin et on refera le document, ou bien, 
     # Python-docx rend difficile l'insertion au milieu. 
